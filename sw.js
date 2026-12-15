@@ -1,5 +1,5 @@
 /* Momentum service worker — offline app shell. Bump CACHE on each release. */
-const CACHE = 'momentum-v1';
+const CACHE = 'momentum-v2';
 const CORE = ['./', './index.html', './manifest.webmanifest', './icon.svg'];
 
 self.addEventListener('install', e => {
@@ -14,6 +14,8 @@ self.addEventListener('activate', e => {
 self.addEventListener('fetch', e => {
   const req = e.request;
   if (req.method !== 'GET') return;
+  // Video is streamed with range requests: always from the network, never from the cache.
+  if (req.destination === 'video' || /\.mp4($|\?)/.test(req.url)) return;
   // Navigations: network-first, fall back to cached app shell (works offline).
   if (req.mode === 'navigate') {
     e.respondWith(
