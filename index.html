@@ -1225,6 +1225,9 @@ html.m3 .btn.ghost{background:transparent}
 .m3more .grid button.on{background:var(--sage)!important;color:var(--sageInk)!important}
 .m3more .grid button.on span{background:rgba(28,30,19,.12)}
 
+/* goals: one per row, so long titles and the days-left label fit the phone-width frame */
+.goalgrid{grid-template-columns:minmax(0,1fr)}
+
 </style></head><body><div id="approot">
 <div class="app">
   <aside class="sidebar">
@@ -1545,12 +1548,83 @@ let syncState='local';
 let _dbTimer=null, _dbWriting=false, _dbPending=false;
 const DB_PATH='app/state';
 
+/* ---------------- desktop link (off unless this browser has been linked) ----------------
+   A small helper on the same computer keeps one copy of the state that the desktop wallpaper also reads
+   and ticks. Open the app once with ?desktop=1 to link this browser, ?desktop=0 to unlink it.
+   Nothing leaves the computer. The helper refuses a save made from an old copy, and then both sides are merged. */
+const DESK_KEY='momentum.desk', DESK_BASE='momentum.desk.base';
+const DESK={url:'http://127.0.0.1:47831/momentum?rev=', rev:'', base:null};
+try{ const q=new URLSearchParams(location.search).get('desktop'); if(q==='1') localStorage.setItem(DESK_KEY,'1'); if(q==='0'){ localStorage.removeItem(DESK_KEY); localStorage.removeItem(DESK_BASE); } }catch(e){}
+function deskOn(){ try{ return localStorage.getItem(DESK_KEY)==='1'; }catch(e){ return false; } }
+const _same=(a,b)=>a===b || JSON.stringify(a)===JSON.stringify(b);
+const _plain=x=>!!x && typeof x==='object' && !Array.isArray(x);
+const _itemKey=x=>_plain(x) ? (x.id||x.title||x.name||x.text) : null;
+/* three-way merge: b = the copy both started from, l = this app, r = the desktop. mine = which side wins a real clash */
+function merge3(b,l,r,mine){
+  if(_same(l,r)) return l; if(_same(l,b)) return r; if(_same(r,b)) return l;
+  if(_plain(l)&&_plain(r)){ const o={}, bb=_plain(b)?b:{}; new Set([...Object.keys(l),...Object.keys(r)]).forEach(k=>{ const v=merge3(bb[k],l[k],r[k],mine); if(v!==undefined) o[k]=v; }); return o; }
+  if(Array.isArray(l)&&Array.isArray(r)){
+    const map=a=>{ const m=new Map(); for(const x of a){ const k=_itemKey(x); if(!k||m.has(k)) return null; m.set(k,x); } return m; };
+    const ml=map(l), mr=map(r), mb=map(Array.isArray(b)?b:[])||new Map();
+    if(ml&&mr){ const out=[]; new Set([...ml.keys(),...mr.keys()]).forEach(k=>{ const v=merge3(mb.get(k),ml.get(k),mr.get(k),mine); if(v!==undefined) out.push(v); }); return out; }
+  }
+  return mine?l:r;
+}
+async function deskCall(rev, body, ms=4000){
+  const c=new AbortController(), t=setTimeout(()=>c.abort(),ms);
+  try{ const r=await fetch(DESK.url+rev, {method:body?'POST':'GET', body, cache:'no-store', signal:c.signal}); if(!r.ok) throw new Error('desktop '+r.status); return await r.text(); }
+  finally{ clearTimeout(t); }
+}
+function deskTake(rev, remote){          // bring the desktop's copy into this app, keeping unsaved changes made here
+  const out=merge3(DESK.base||{}, JSON.parse(JSON.stringify(state)), remote, (state._savedAt||0)>=(remote._savedAt||0));
+  out._savedAt=Math.max(state._savedAt||0, remote._savedAt||0)+1;
+  state=mergeState(out); DESK.rev=rev; deskKeep(remote);
+  const ob=document.getElementById('obOverlay'); if(ob && state.profile.onboarded) ob.remove();
+  const strip=o=>({...o,_savedAt:0,_ui:0}); return !_same(strip(out), strip(remote));   // true = the desktop still needs our changes
+}
+function deskKeep(base){                 // the state and the copy it was merged with are always stored together
+  DESK.base=base; const j=JSON.stringify(state);
+  try{ window.name='MST'+j; }catch(e){}
+  try{ localStorage.setItem(LS_KEY,j); localStorage.setItem(DESK_BASE,JSON.stringify(base)); }catch(e){}
+}
+function deskDoc(){
+  try{ DESK.base=JSON.parse(localStorage.getItem(DESK_BASE)||'null'); }catch(e){}
+  const split=t=>{ const i=t.indexOf('\n'); return [t.slice(0,i), t.slice(i+1)]; };
+  const pull=async ms=>{
+    const t=await deskCall(DESK.rev,null,ms);
+    if(t==='same') return 'same'; if(t==='empty'){ DESK.rev='0'; return 'empty'; }
+    if(DESK.rev && (_dbPending||_dbWriting)) return 'busy';       // the save on its way will meet this copy and merge
+    const [rev,json]=split(t); return deskTake(rev, JSON.parse(json)) ? 'ours' : 'theirs';
+  };
+  return {
+    async get(){ const r=await pull(60000); return {exists:r!=='empty', data:()=>state}; },   // long wait: the browser may be asking for permission
+    async set(doc){
+      if(!DESK.rev) await pull();
+      for(let i=0;i<5;i++){
+        const sent=JSON.parse(JSON.stringify(i?state:doc)); sent.__mst=true; const t=await deskCall(DESK.rev||'0', JSON.stringify(sent)), [word,rest]=split(t);
+        if(word==='saved'){ DESK.rev=rest; deskKeep(sent); return; }
+        const [rev,json]=split(rest); if(json) deskTake(rev, JSON.parse(json)); else DESK.rev=rev; render();
+      }
+      throw new Error('desktop busy');
+    },
+    onSnapshot(){
+      let on=false;
+      const tick=async()=>{ if(on||document.hidden) return; on=true;
+        try{ const r=await pull(); if(r==='theirs'||r==='ours') render(); if(r==='ours'||r==='empty'||(_dbPending&&!_dbWriting)) { _dbPending=true; flushDbSave(); } else if(syncState==='offline'){ syncState='synced'; updateSyncBadge(); } }
+        catch(e){ if(syncState!=='offline'){ syncState='offline'; updateSyncBadge(); } }
+        on=false; };
+      setInterval(tick,2000); document.addEventListener('visibilitychange',tick); window.addEventListener('focus',tick);
+    }
+  };
+}
+
 async function initSync(){
   try{ if(window.claude && claude.use){
     DB = await claude.use('db');
     try{ CAP.downloads = await claude.use('downloads'); }catch(e){}
   } }catch(e){ DB=null; }
   if(DB){ try{ DBDOC=DB.doc(DB_PATH); }catch(e){ DB=null; DBDOC=null; } }
+  else if(deskOn()) DBDOC=deskDoc();
   if(DBDOC){
     try{
       const snap=await DBDOC.get();
@@ -1609,6 +1683,7 @@ function flushDbNow(){ if(_dbPending && DBDOC && !_dbWriting){ clearTimeout(_dbT
 function syncNow(){ if(!DBDOC){ toast('Saved on this device — cloud unavailable'); return; } toast('Syncing…'); _dbPending=true; flushDbSave(); }
 function updateSyncBadge(){ const el=document.getElementById('syncBadge'); if(!el) return;
   const map={synced:['Synced to your account','var(--good)'],saving:['Saving…','var(--warn)'],pending:['Saving…','var(--warn)'],local:['Saved on this device','var(--muted)'],offline:['Saved here · cloud unavailable','var(--warn)'],viewonly:['View only','var(--muted)']};
+  if(!DB && DBDOC){ map.synced[0]='Linked to your desktop'; map.offline[0]='Saved here, desktop not reachable'; }
   const m=map[syncState]||map.local; el.innerHTML=`<span class="dot" style="background:${m[1]};box-shadow:0 0 8px ${m[1]}"></span> ${m[0]}`;
 }
 function genId(){ return Date.now().toString(36)+Math.random().toString(36).slice(2,7); }
@@ -2624,7 +2699,7 @@ VIEWS.goals = function(){
   return `<div class="page-head"><div><h2>Goals</h2><div class="lede">Connect your daily actions to who you want to be by December.</div></div><button class="btn primary" data-action="addgoal">${ic('plus')}New goal</button></div>
   ${decemberMePanel()}
   <h3 style="margin:24px 0 12px;font-size:16px">Long-term goals</h3>
-  ${state.bigGoals.length? `<div class="grid g2">${state.bigGoals.map(goalCard).join('')}</div>`
+  ${state.bigGoals.length? `<div class="grid g2 goalgrid">${state.bigGoals.map(goalCard).join('')}</div>`
     : `<div class="card"><div class="empty"><div class="big"></div><div class="t">No goals yet</div><div>Add goals like "Get fitter", "Learn AI", "Improve academics" — each with milestones.</div><button class="btn primary" data-action="addgoal" style="margin-top:12px">${ic('plus')}Create your first goal</button></div></div>`}`;
 };
 function goalCard(g){

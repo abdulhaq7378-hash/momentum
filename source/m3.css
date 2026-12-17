@@ -352,3 +352,6 @@ html.m3 .btn.ghost{background:transparent}
 .m3more .grid button span{width:40px;height:40px;border-radius:50%;background:rgba(255,255,255,.06);display:grid;place-items:center}
 .m3more .grid button.on{background:var(--sage)!important;color:var(--sageInk)!important}
 .m3more .grid button.on span{background:rgba(28,30,19,.12)}
+
+/* goals: one per row, so long titles and the days-left label fit the phone-width frame */
+.goalgrid{grid-template-columns:minmax(0,1fr)}
